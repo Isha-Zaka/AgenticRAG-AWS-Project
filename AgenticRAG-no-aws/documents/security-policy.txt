@@ -1,0 +1,2 @@
+Fictional Northstar Technology — Information Security Policy (v2.0)
+Customer data must be encrypted in transit and at rest. Production access requires MFA, least-privilege roles and quarterly access reviews. Services that handle customer data must complete a security review before production deployment. Suspected security incidents must be reported to the security operations team within one hour. Secrets must not be stored in source code or logs.
