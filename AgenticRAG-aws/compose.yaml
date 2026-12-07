@@ -1,37 +1,30 @@
 services:
   postgres:
     image: postgres:16
-    environment:
-      POSTGRES_USER: rag
-      POSTGRES_PASSWORD: localrag
-      POSTGRES_DB: rag
+    environment: {POSTGRES_USER: rag, POSTGRES_PASSWORD: localrag, POSTGRES_DB: rag}
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
       test: [CMD-SHELL, 'pg_isready -U rag -d rag']
       interval: 5s
       timeout: 5s
       retries: 20
-  qdrant:
-    image: qdrant/qdrant:v1.13.6
-    volumes: [vectors:/qdrant/storage]
   backend:
     build: ./backend
     env_file: .env
     environment:
       DATABASE_URL: postgresql://rag:localrag@postgres:5432/rag
-      QDRANT_URL: http://qdrant:6333
-      DOCUMENT_DIR: /data/documents
-    volumes: [files:/data/documents, './documents:/samples:ro']
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
     depends_on:
       postgres: {condition: service_healthy}
-      qdrant: {condition: service_started}
     ports: ['127.0.0.1:8000:8000']
   frontend:
     build: ./frontend
     environment:
-      AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET in .env}
-      API_TOKEN_SECRET: ${API_TOKEN_SECRET:?Set API_TOKEN_SECRET in .env}
-      DEMO_PASSWORD: ${DEMO_PASSWORD:?Set DEMO_PASSWORD in .env}
+      AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET}
+      API_TOKEN_SECRET: ${API_TOKEN_SECRET:?Set API_TOKEN_SECRET}
+      DEMO_PASSWORD: ${DEMO_PASSWORD:?Set DEMO_PASSWORD}
       AUTH_TRUST_HOST: 'true'
       AUTH_URL: http://localhost:3000
       BACKEND_URL: http://backend:8000
@@ -39,5 +32,3 @@ services:
     depends_on: [backend]
 volumes:
   pgdata:
-  vectors:
-  files:

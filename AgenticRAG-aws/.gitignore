@@ -4,3 +4,5 @@ __pycache__/
 node_modules/
 .next/
 *.pyc
+infrastructure/images.env
+infrastructure/deployment.env

@@ -1,5 +1,3 @@
 class Retriever:
-    def __init__(self, vectors, k):
-        self.vectors,self.k=vectors,k
-    def retrieve(self, query):
-        return self.vectors.search(query,self.k)
+    def __init__(self, kb): self.kb=kb
+    def retrieve(self, query): return self.kb.retrieve(query)

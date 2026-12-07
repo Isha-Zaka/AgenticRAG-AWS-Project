@@ -2,8 +2,8 @@ from langgraph.graph import StateGraph, START, END
 from app.agent.state import AgentState
 from app.agent.nodes import Nodes
 
-def build_graph(llm,retriever,checkpointer,max_searches=3):
-    nodes=Nodes(llm,retriever)
+def build_graph(llm,retriever,checkpointer,max_searches=3,guardrails=None):
+    nodes=Nodes(llm,retriever,guardrails)
     g=StateGraph(AgentState)
     for name in ('analyze','retrieve','grade','rewrite','answer'):
         g.add_node(name,getattr(nodes,name))

@@ -10,7 +10,7 @@ async function proxy(req:Request, ctx:{params:Promise<{path:string[]}>}){
   if(req.method!=="GET" && req.headers.get("origin")!==new URL(process.env.AUTH_URL||"http://localhost:3000").origin) return new Response("Invalid origin",{status:403});
   const {path}=await ctx.params;
   const route=path.join("/");
-  if(!/^(documents(?:\/[0-9a-f-]{36})?|chat(?:\/stream|\/[0-9a-f-]{36})?)$/.test(route)) return new Response("Not found",{status:404});
+  if(!/^(sync|documents(?:\/[0-9a-f-]{36})?|chat(?:\/stream|\/[0-9a-f-]{36})?)$/.test(route)) return new Response("Not found",{status:404});
   const token=await new SignJWT({}).setProtectedHeader({alg:"HS256"}).setSubject(session.user.email).setIssuer("rag-frontend").setAudience("rag-backend").setIssuedAt().setExpirationTime("2m").sign(new TextEncoder().encode(secret));
   const headers=new Headers({authorization:`Bearer ${token}`});
   const contentType=req.headers.get("content-type"); if(contentType) headers.set("content-type",contentType);

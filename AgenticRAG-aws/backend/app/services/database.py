@@ -19,3 +19,22 @@ class Database:
     def delete_document(self, id):
         with self.pool.connection() as c:
             c.execute('DELETE FROM documents WHERE id=%s',(id,))
+    def init_sync(self):
+        with self.pool.connection() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS kb_sync (id int PRIMARY KEY, status text NOT NULL, job_id text)")
+            c.execute("INSERT INTO kb_sync VALUES (1,'DIRTY',NULL) ON CONFLICT DO NOTHING")
+    def sync_state(self):
+        with self.pool.connection() as c:
+            return c.execute('SELECT status,job_id FROM kb_sync WHERE id=1').fetchone()
+    def set_sync(self,status,job_id=None):
+        with self.pool.connection() as c:
+            c.execute('UPDATE kb_sync SET status=%s, job_id=%s WHERE id=1',(status,job_id))
+    def exclusive(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def locked():
+            with self.pool.connection() as c:
+                c.execute('SELECT pg_advisory_lock(7123901)')
+                try: yield
+                finally: c.execute('SELECT pg_advisory_unlock(7123901)')
+        return locked()

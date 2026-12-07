@@ -1,0 +1,255 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Enterprise RAG traditional AWS hosting (existing vector-based Bedrock KB, S3 and Guardrail)
+Parameters:
+  BackendImage: {Type: String}
+  FrontendImage: {Type: String}
+  BucketName: {Type: String}
+  KnowledgeBaseId: {Type: String}
+  DataSourceId: {Type: String}
+  GuardrailId: {Type: String}
+  GuardrailVersion: {Type: String, Default: '1'}
+  ModelId: {Type: String, Default: 'amazon.nova-lite-v1:0'}
+  DomainName: {Type: String, Description: 'Existing DNS name for the UI, e.g. rag.example.com'}
+  CertificateArn: {Type: String, Description: 'Issued ACM certificate ARN in this region matching DomainName'}
+  AllowedCidr: {Type: String, Description: 'Your public IPv4 CIDR, e.g. your IP/32; use 0.0.0.0/0 only if intentional'}
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties: {CidrBlock: '10.40.0.0/16', EnableDnsSupport: true, EnableDnsHostnames: true}
+  Igw:
+    Type: AWS::EC2::InternetGateway
+  Attach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: Attach
+    Properties: {RouteTableId: !Ref PublicRoutes, DestinationCidrBlock: '0.0.0.0/0', GatewayId: !Ref Igw}
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: '10.40.1.0/24', AvailabilityZone: !Select [0, !GetAZs '']}
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: '10.40.2.0/24', AvailabilityZone: !Select [1, !GetAZs '']}
+  PublicAssociationA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRoutes}
+  PublicAssociationB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRoutes}
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: '10.40.11.0/24', AvailabilityZone: !Select [0, !GetAZs '']}
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: '10.40.12.0/24', AvailabilityZone: !Select [1, !GetAZs '']}
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS from learner IP range
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AllowedCidr}
+  TaskSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Frontend from ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3000, ToPort: 3000, SourceSecurityGroupId: !Ref AlbSg}
+  DbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL from ECS task only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref TaskSg}
+  DbSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties: {DBSubnetGroupDescription: Isolated database subnets, SubnetIds: [!Ref PrivateA, !Ref PrivateB]}
+  DbPassword:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString: {PasswordLength: 32, ExcludePunctuation: true}
+  AuthSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString: {PasswordLength: 48, ExcludePunctuation: true}
+  ApiSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString: {PasswordLength: 48, ExcludePunctuation: true}
+  DemoPassword:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString: {PasswordLength: 32, ExcludePunctuation: true}
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: rag
+      MasterUsername: ragadmin
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbPassword}:SecretString}}'
+      DBSubnetGroupName: !Ref DbSubnets
+      VPCSecurityGroups: [!Ref DbSg]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy']
+      Policies:
+        - PolicyName: ReadTaskSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource: [!Ref DbPassword, !Ref AuthSecret, !Ref ApiSecret, !Ref DemoPassword]
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: AgentServices
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream']
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/${ModelId}'
+              - Effect: Allow
+                Action: ['bedrock:Retrieve', 'bedrock:StartIngestionJob', 'bedrock:GetIngestionJob']
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/${KnowledgeBaseId}'
+              - Effect: Allow
+                Action: 'bedrock:ApplyGuardrail'
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/${GuardrailId}'
+              - Effect: Allow
+                Action: ['s3:PutObject', 's3:DeleteObject']
+                Resource: !Sub 'arn:aws:s3:::${BucketName}/documents/*'
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/ecs/${AWS::StackName}', RetentionInDays: 7}
+  Cluster:
+    Type: AWS::ECS::Cluster
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: [InternetRoute, PublicAssociationA, PublicAssociationB]
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicA, !Ref PublicB]
+      SecurityGroups: [!Ref AlbSg]
+      LoadBalancerAttributes: [{Key: idle_timeout.timeout_seconds, Value: '180'}]
+  Target:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 3000
+      TargetType: ip
+      HealthCheckPath: /health
+      Matcher: {HttpCode: '200'}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      Certificates: [{CertificateArn: !Ref CertificateArn}]
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref Target}]
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub '${AWS::StackName}-app'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: backend
+          Image: !Ref BackendImage
+          Essential: true
+          PortMappings: [{ContainerPort: 8000}]
+          HealthCheck:
+            Command: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(''http://127.0.0.1:8000/health'', timeout=3)"']
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 90
+          Environment:
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: BEDROCK_MODEL_ID, Value: !Ref ModelId}
+            - {Name: S3_BUCKET, Value: !Ref BucketName}
+            - {Name: KNOWLEDGE_BASE_ID, Value: !Ref KnowledgeBaseId}
+            - {Name: DATA_SOURCE_ID, Value: !Ref DataSourceId}
+            - {Name: GUARDRAIL_ID, Value: !Ref GuardrailId}
+            - {Name: GUARDRAIL_VERSION, Value: !Ref GuardrailVersion}
+            - {Name: DATABASE_HOST, Value: !GetAtt Database.Endpoint.Address}
+          Secrets:
+            - {Name: DATABASE_PASSWORD, ValueFrom: !Ref DbPassword}
+            - {Name: API_TOKEN_SECRET, ValueFrom: !Ref ApiSecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: backend}
+        - Name: frontend
+          Image: !Ref FrontendImage
+          Essential: true
+          DependsOn: [{ContainerName: backend, Condition: HEALTHY}]
+          PortMappings: [{ContainerPort: 3000}]
+          Environment:
+            - {Name: AUTH_URL, Value: !Sub 'https://${DomainName}'}
+            - {Name: AUTH_TRUST_HOST, Value: 'true'}
+            - {Name: BACKEND_URL, Value: 'http://127.0.0.1:8000'}
+          Secrets:
+            - {Name: AUTH_SECRET, ValueFrom: !Ref AuthSecret}
+            - {Name: API_TOKEN_SECRET, ValueFrom: !Ref ApiSecret}
+            - {Name: DEMO_PASSWORD, ValueFrom: !Ref DemoPassword}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref Logs, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: frontend}
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, PublicAssociationA, PublicAssociationB]
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref Task
+      LaunchType: FARGATE
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: 180
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicA, !Ref PublicB]
+          SecurityGroups: [!Ref TaskSg]
+      LoadBalancers: [{ContainerName: frontend, ContainerPort: 3000, TargetGroupArn: !Ref Target}]
+Outputs:
+  AppUrl: {Value: !Sub 'https://${DomainName}'}
+  LoadBalancerDNS: {Value: !GetAtt Alb.DNSName}
+  LoadBalancerZone: {Value: !GetAtt Alb.CanonicalHostedZoneID}
+  DemoPasswordSecret: {Value: !Ref DemoPassword}
+  LogGroup: {Value: !Ref Logs}
+  ClusterName: {Value: !Ref Cluster}
+  ServiceName: {Value: !GetAtt Service.Name}
